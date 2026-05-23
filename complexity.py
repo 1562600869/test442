@@ -146,6 +146,7 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.current_function: Optional[FunctionMetrics] = None
         self.call_graph: Dict[str, Set[str]] = defaultdict(set)
         self.all_function_names: Set[str] = set()
+        self.all_called_names: Set[str] = set()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
         self._handle_function(node, node.name)
@@ -190,16 +191,18 @@ class ComplexityVisitor(ast.NodeVisitor):
         self.current_function = None
 
     def visit_Call(self, node: ast.Call) -> None:
-        if self.current_function:
-            if isinstance(node.func, ast.Name):
-                called_name = node.func.id
+        if isinstance(node.func, ast.Name):
+            called_name = node.func.id
+            self.all_called_names.add(called_name)
+            if self.current_function:
                 self.call_graph[self.current_function.name].add(called_name)
                 self.current_function.calls.add(called_name)
-            elif isinstance(node.func, ast.Attribute):
-                if isinstance(node.func.value, ast.Name):
-                    called_name = f"{node.func.value.id}.{node.func.attr}"
-                    self.call_graph[self.current_function.name].add(called_name)
-                    self.current_function.calls.add(called_name)
+        elif isinstance(node.func, ast.Attribute):
+            self.all_called_names.add(node.func.attr)
+            if self.current_function and isinstance(node.func.value, ast.Name):
+                called_name = f"{node.func.value.id}.{node.func.attr}"
+                self.call_graph[self.current_function.name].add(called_name)
+                self.current_function.calls.add(called_name)
         self.generic_visit(node)
 
     def _count_effective_lines(self, node: ast.AST) -> int:
@@ -253,8 +256,6 @@ class ComplexityVisitor(ast.NodeVisitor):
         return visitor.complexity
 
     def _calculate_cognitive(self, node: ast.AST) -> int:
-        total = 0
-
         class CognitiveVisitor(ast.NodeVisitor):
             def __init__(self):
                 self.nesting_level = 0
@@ -265,6 +266,12 @@ class ComplexityVisitor(ast.NodeVisitor):
                 self.nesting_level += 1
                 self.generic_visit(node)
                 self.nesting_level -= 1
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self._visit_nested(node, 1)
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self._visit_nested(node, 1)
 
             def visit_If(self, node: ast.If) -> None:
                 self._visit_nested(node, 1)
@@ -278,9 +285,19 @@ class ComplexityVisitor(ast.NodeVisitor):
             def visit_While(self, node: ast.While) -> None:
                 self._visit_nested(node, 1)
 
+            def visit_With(self, node: ast.With) -> None:
+                self._visit_nested(node, 1)
+
+            def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+                self._visit_nested(node, 1)
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                self.generic_visit(node)
+
             def visit_Try(self, node: ast.Try) -> None:
                 for handler in node.handlers:
                     self._visit_nested(handler, 1)
+                self.generic_visit(node)
 
             def visit_comprehension(self, node: ast.comprehension) -> None:
                 self._visit_nested(node, 1)
@@ -354,11 +371,13 @@ class FunctionAnalyzer:
         self.file_functions: Dict[str, Dict[str, FunctionMetrics]] = defaultdict(dict)
         self.call_graph: Dict[str, Set[str]] = defaultdict(set)
         self.reverse_call_graph: Dict[str, Set[str]] = defaultdict(set)
+        self.all_called_names: Set[str] = set()
+        self.python_files: List[str] = []
 
     def analyze(self) -> None:
-        python_files = self._find_python_files()
+        self.python_files = self._find_python_files()
 
-        for file_path in python_files:
+        for file_path in self.python_files:
             self._analyze_file(file_path)
 
         self._build_call_relationships()
@@ -391,6 +410,8 @@ class FunctionAnalyzer:
             visitor = ComplexityVisitor(source_lines)
             visitor.visit(tree)
 
+            self.all_called_names.update(visitor.all_called_names)
+
             for func_name, metrics in visitor.functions.items():
                 metrics.file_path = file_path
                 self.all_functions[f"{file_path}:{func_name}"] = metrics
@@ -414,7 +435,7 @@ class FunctionAnalyzer:
     def find_unused_private_functions(self) -> List[FunctionMetrics]:
         unused = []
         for key, func in self.all_functions.items():
-            if func.is_private and not func.called_by:
+            if func.is_private and func.name not in self.all_called_names:
                 unused.append(func)
         return unused
 
@@ -423,30 +444,49 @@ class GitHotspotAnalyzer:
     def __init__(self, src_path: str):
         self.src_path = src_path
         self.file_modifications: Dict[str, int] = defaultdict(int)
+        self._python_files: List[str] = []
 
-    def analyze(self, max_commits: int = 100) -> None:
+    def analyze(self, max_commits: int = 100, python_files: Optional[List[str]] = None) -> None:
+        if python_files:
+            self._python_files = python_files
+        else:
+            self._python_files = self._find_python_files()
+
         if not os.path.isdir(self.src_path):
             working_dir = os.path.dirname(self.src_path)
         else:
             working_dir = self.src_path
 
-        try:
-            result = subprocess.run(
-                ['git', 'log', '--name-only', '--pretty=format:', f'-{max_commits}'],
-                cwd=working_dir,
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
+        for file_path in self._python_files:
+            try:
+                rel_path = os.path.relpath(file_path, working_dir)
+                result = subprocess.run(
+                    ['git', 'log', '--follow', '--oneline', f'-{max_commits}', '--', rel_path],
+                    cwd=working_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=30
+                )
 
-            if result.returncode == 0:
-                for line in result.stdout.splitlines():
-                    line = line.strip()
-                    if line and line.endswith('.py'):
-                        abs_path = os.path.abspath(os.path.join(working_dir, line))
-                        self.file_modifications[abs_path] += 1
-        except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
-            pass
+                if result.returncode == 0:
+                    count = len([line for line in result.stdout.splitlines() if line.strip()])
+                    abs_path = os.path.abspath(file_path)
+                    self.file_modifications[abs_path] = count
+            except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
+                continue
+
+    def _find_python_files(self) -> List[str]:
+        python_files = []
+        if os.path.isfile(self.src_path):
+            if self.src_path.endswith('.py'):
+                python_files.append(self.src_path)
+        else:
+            for root, dirs, files in os.walk(self.src_path):
+                dirs[:] = [d for d in dirs if not d.startswith('.') and d not in {'venv', '__pycache__', 'build', 'dist'}]
+                for file in files:
+                    if file.endswith('.py'):
+                        python_files.append(os.path.join(root, file))
+        return python_files
 
     def get_modification_count(self, file_path: str) -> int:
         abs_path = os.path.abspath(file_path)
@@ -712,7 +752,7 @@ def main():
     analyzer.analyze()
 
     git_analyzer = GitHotspotAnalyzer(args.src)
-    git_analyzer.analyze(max_commits=args.max_commits)
+    git_analyzer.analyze(max_commits=args.max_commits, python_files=analyzer.python_files)
 
     report = ReportGenerator(analyzer, git_analyzer)
     report.print_color_report()
